@@ -1,0 +1,177 @@
+name: update-dictionary
+
+# 辞書を定期的に生成し直して、`public/`の生成物を更新します。
+#
+# リリースアセットではなく`public/`へコミットするのは、
+# READMEで案内しているダウンロード先がデフォルトブランチのraw URLだからです。
+# コミットにしておくと前回との差分もGitHubで確認できます。
+# 公開リポジトリのscheduleは60日間リポジトリに活動が無いと自動で無効化されますが、
+# 更新のコミットが活動になるので止まりにくくなります。
+on:
+  schedule:
+    - cron: "0 18 * * 0" # 日本時間で月曜日の03:00
+  # 目で確認したい時に手動で生成できるようにします。
+  # デフォルトブランチ以外で実行した時は生成だけを行い、
+  # 生成物はArtifactから取得できます。
+  workflow_dispatch:
+    inputs:
+      allow-large-increase:
+        # 単語は年に7%ほど増えるので、生成が長く止まった後は増加が110%を超えます。
+        # その時は生成物を目で確認したうえで、これを有効にして実行してください。
+        description: 単語数が前回の110%を超えていても更新する
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    name: generate
+    # stack.yamlのresolverが使うGHC 9.2.8を動かせるイメージに固定しています。
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read # リポジトリコンテンツの読み取り
+    # キャッシュが無い時は依存のビルドに時間がかかります。
+    # ニコニコ大百科の記事一覧の取得は手元では5分ほどでした。
+    timeout-minutes: 120
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
+        with:
+          ghc-version: "9.2.8" # stack.yamlのresolverに合わせます。
+          enable-stack: true
+      # プログラムが取得結果を保存する`cache/`は絶対にキャッシュに入れないでください。
+      # `cache/`があるとサイトへ取りに行かなくなるので、辞書が更新されなくなります。
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.stack
+            .stack-work
+          key: stack-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'package.yaml') }}
+      - run: stack --system-ghc --no-install-ghc build
+      # 復元と保存を1つにまとめた`actions/cache`はジョブが失敗すると保存しません。
+      # 取得や検査で失敗するたびに依存をビルドし直さないように、ビルドの直後に保存します。
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.stack
+            .stack-work
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Generate dictionary
+        run: |
+          set -euo pipefail
+          cp public/dic-nico-intersection-pixiv-google.txt "$RUNNER_TEMP/old.txt"
+          stack --system-ghc --no-install-ghc exec dic-nico-intersection-pixiv
+      # 検査で失敗した時も生成物を確認できるように、検査の前にアップロードします。
+      # 公開するジョブはこのジョブが成功した時にしか動きません。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dictionary
+          path: public/dic-nico-intersection-pixiv-google.txt
+          if-no-files-found: error
+      # スクレイピング先の構造が変わるなどして取得に失敗しても、
+      # プログラムは例外を出さずに空に近い辞書を書き出すことがあります。
+      # 壊れた辞書を公開しないように、単語数が前回から大きく変わった時は失敗させます。
+      - name: Check dictionary
+        id: check
+        env:
+          # scheduleで動いた時は空文字列になります。
+          ALLOW_LARGE_INCREASE: ${{ inputs.allow-large-increase }}
+        run: |
+          set -euo pipefail
+          new_file=public/dic-nico-intersection-pixiv-google.txt
+          # `#`で始まるヘッダと空行を除いた行が単語です。
+          entries() {
+            grep --invert-match --regexp='^#' --regexp='^$' "$1" || true
+          }
+          old_count=$(entries "$RUNNER_TEMP/old.txt" | wc --lines)
+          new_count=$(entries "$new_file" | wc --lines)
+          echo "前回の単語数: $old_count"
+          echo "今回の単語数: $new_count"
+          if [ "$old_count" -eq 0 ]; then
+            echo '::error::前回の辞書に単語がありません。'
+            exit 1
+          fi
+          if [ $((new_count * 10)) -lt $((old_count * 9)) ]; then
+            echo '::error::単語数が前回の90%を下回っています。'
+            exit 1
+          fi
+          if [ $((new_count * 10)) -gt $((old_count * 11)) ]; then
+            if [ "$ALLOW_LARGE_INCREASE" = 'true' ]; then
+              echo '::warning::単語数が前回の110%を超えていますが、指定に従って更新します。'
+            else
+              echo '::error::単語数が前回の110%を超えています。'
+              exit 1
+            fi
+          fi
+          # ヘッダの生成日時は毎回変わるので、単語に差分がある時だけ更新します。
+          if cmp --silent <(entries "$RUNNER_TEMP/old.txt") <(entries "$new_file"); then
+            echo '単語に変更はありません。'
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  # Hackageから取得した依存をビルドして実行するジョブに書き込みの権限を渡さないように、
+  # 生成と公開でジョブを分けています。
+  publish:
+    name: publish
+    needs: generate
+    # scheduleは常にデフォルトブランチで動きます。
+    if: >-
+      needs.generate.outputs.changed == 'true' &&
+      (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # 生成物を載せたブランチのpushとマージ
+      pull-requests: write # pull requestの作成とマージ
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dictionary
+          path: public
+      # デフォルトブランチはpull requestを必須にしていて直接pushできないので、
+      # pull requestを作ってそのままマージします。
+      - name: Create and merge pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="bump-public-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh auth setup-git
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --create "$branch"
+          git add public/dic-nico-intersection-pixiv-google.txt
+          git commit --message 'feat: bump: public'
+          git push origin "$branch"
+          gh pr create \
+            --base "$GITHUB_REF_NAME" \
+            --head "$branch" \
+            --title 'feat: bump: public' \
+            --body "[update-dictionary]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)が生成した辞書です。"
+          # 作成した直後はマージできるかの判定が終わっていないことがあるので、少し待って再試行します。
+          for attempt in 1 2 3 4 5; do
+            if gh pr merge "$branch" --merge; then
+              git push origin --delete "$branch"
+              exit 0
+            fi
+            echo "マージに失敗しました。再試行します: $attempt"
+            sleep 10
+          done
+          echo '::error::pull requestをマージできませんでした。'
+          exit 1

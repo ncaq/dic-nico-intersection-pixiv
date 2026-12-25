@@ -22,7 +22,6 @@ import           Data.Store
 import           Data.String
 import           Data.Text                   (Text)
 import qualified Data.Text                   as T
-import           Data.Text.ICU.Translit
 import qualified Data.Text.IO                as T
 import           Data.Text.Metrics
 import           Data.Text.Normalize
@@ -147,10 +146,10 @@ getDicNicoPage href = recoverAll backoffLimitRetryPolicy $ \_ -> do
       dic = S.fromList $ zipWith
             (\w extra ->
                let yomi = T.takeWhile (/= ')') $ fromJust $ T.stripPrefix "(" extra
-                   hiraganaYomi = katakanaToHiragana yomi
                in Entry
                   { entryWord = normalizeWord w
-                  , entryYomi = normalizeWord hiraganaYomi
+                    -- 半角カタカナも変換できるように、正規化してからひらがなにします。
+                  , entryYomi = katakanaToHiragana $ normalizeWord yomi
                   , entryRedirect = "(リダイレクト)" `T.isInfixOf` extra
                   }) ws extras
       naviHrefs = join $ maybeToList $ scrapeStringLike doc (htmls ("a" @: [hasClass "navi"]))
@@ -237,10 +236,24 @@ toFuzzy w =
 
 -- | カタカナをひらがなに変換します。
 -- 長音記号を文字に変換しません。
--- icuで変換します。
--- 普通に呼び出すと長音記号が変換されてしまうので、カタカナには使われない文字を使って誤魔化しています。
+-- 入力は`normalizeWord`でNFKCに正規化されていることを前提にしています。
+-- 半角カタカナや組文字は正規化で全角カタカナになるので、ここでは全角カタカナだけを扱います。
+-- 以前はICUの`Katakana-Hiragana`で変換していましたが、
+-- ICUに依存するとビルドできる環境が限られるので、同じ結果になる対応を自前で持っています。
 katakanaToHiragana :: Text -> Text
-katakanaToHiragana = T.replace "!" "ー" . transliterate (trans "Katakana-Hiragana") . T.replace "ー" "!"
+katakanaToHiragana = T.concatMap toHiragana
+  where -- 対応するひらがなが単純な位置には無い文字は、ICUの変換結果に合わせます。
+        toHiragana 'ヵ' = "か"
+        toHiragana 'ヶ' = "け"
+        toHiragana 'ヷ' = "わ\x3099"
+        toHiragana 'ヸ' = "ゐ\x3099"
+        toHiragana 'ヹ' = "ゑ\x3099"
+        toHiragana 'ヺ' = "を\x3099"
+        toHiragana 'ヿ' = "こと"
+        toHiragana c
+          -- カタカナとひらがなはUnicodeで同じ順番に並んでいるので、差の分だけずらせば変換できます。
+          | 'ァ' <= c && c <= 'ヶ' || c == 'ヽ' || c == 'ヾ' = T.singleton $ chr $ ord c - 0x60
+          | otherwise = T.singleton c
 
 -- | `Char`がひらがなであることを判定します。
 -- Unicodeの平仮名ブロックとは一致せず、読みを持つものだけに限定しています。
