@@ -14,6 +14,13 @@ on:
   # デフォルトブランチ以外で実行した時は生成だけを行い、
   # 生成物はArtifactから取得できます。
   workflow_dispatch:
+    inputs:
+      allow-large-increase:
+        # 単語は年に7%ほど増えるので、生成が長く止まった後は増加が110%を超えます。
+        # その時は生成物を目で確認したうえで、これを有効にして実行してください。
+        description: 単語数が前回の110%を超えていても更新する
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -43,23 +50,43 @@ jobs:
           enable-stack: true
       # プログラムが取得結果を保存する`cache/`は絶対にキャッシュに入れないでください。
       # `cache/`があるとサイトへ取りに行かなくなるので、辞書が更新されなくなります。
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
         with:
           path: |
             ~/.stack
             .stack-work
           key: stack-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'package.yaml') }}
       - run: stack --system-ghc --no-install-ghc build
+      # 復元と保存を1つにまとめた`actions/cache`はジョブが失敗すると保存しません。
+      # 取得や検査で失敗するたびに依存をビルドし直さないように、ビルドの直後に保存します。
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.stack
+            .stack-work
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Generate dictionary
         run: |
           set -euo pipefail
           cp public/dic-nico-intersection-pixiv-google.txt "$RUNNER_TEMP/old.txt"
           stack --system-ghc --no-install-ghc exec dic-nico-intersection-pixiv
+      # 検査で失敗した時も生成物を確認できるように、検査の前にアップロードします。
+      # 公開するジョブはこのジョブが成功した時にしか動きません。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dictionary
+          path: public/dic-nico-intersection-pixiv-google.txt
+          if-no-files-found: error
       # スクレイピング先の構造が変わるなどして取得に失敗しても、
       # プログラムは例外を出さずに空に近い辞書を書き出すことがあります。
       # 壊れた辞書を公開しないように、単語数が前回から大きく変わった時は失敗させます。
       - name: Check dictionary
         id: check
+        env:
+          # scheduleで動いた時は空文字列になります。
+          ALLOW_LARGE_INCREASE: ${{ inputs.allow-large-increase }}
         run: |
           set -euo pipefail
           new_file=public/dic-nico-intersection-pixiv-google.txt
@@ -75,9 +102,17 @@ jobs:
             echo '::error::前回の辞書に単語がありません。'
             exit 1
           fi
-          if [ $((new_count * 10)) -lt $((old_count * 9)) ] || [ $((new_count * 10)) -gt $((old_count * 11)) ]; then
-            echo '::error::単語数が前回の90%から110%の範囲に収まっていません。'
+          if [ $((new_count * 10)) -lt $((old_count * 9)) ]; then
+            echo '::error::単語数が前回の90%を下回っています。'
             exit 1
+          fi
+          if [ $((new_count * 10)) -gt $((old_count * 11)) ]; then
+            if [ "$ALLOW_LARGE_INCREASE" = 'true' ]; then
+              echo '::warning::単語数が前回の110%を超えていますが、指定に従って更新します。'
+            else
+              echo '::error::単語数が前回の110%を超えています。'
+              exit 1
+            fi
           fi
           # ヘッダの生成日時は毎回変わるので、単語に差分がある時だけ更新します。
           if cmp --silent <(entries "$RUNNER_TEMP/old.txt") <(entries "$new_file"); then
@@ -86,11 +121,6 @@ jobs:
           else
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dictionary
-          path: public/dic-nico-intersection-pixiv-google.txt
-          if-no-files-found: error
 
   # Hackageから取得した依存をビルドして実行するジョブに書き込みの権限を渡さないように、
   # 生成と公開でジョブを分けています。
